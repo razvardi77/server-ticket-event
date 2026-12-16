@@ -30,3 +30,11 @@ src/openapi_server/apis/orders_api_base.py
 
 # Hand-written tests (the generator would replace them with stubs)
 tests/*
+
+# Hand-edited: Postgres persistence (dependencies, compose services, Docker stages)
+Dockerfile
+docker-compose.yaml
+requirements.txt
+setup.cfg
+pyproject.toml
+README.md

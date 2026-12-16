@@ -1,3 +1,4 @@
+# Settings come from .env (copy .env.example). Compose reads it automatically.
 services:
   service:
     build:
@@ -5,24 +6,55 @@ services:
       target: service
     ports:
       - "8080:8080"
-    command: uvicorn openapi_server.main:app --host 0.0.0.0 --port 8080
+    # Migrate + seed (no-op when already done), then serve.
+    command: sh -c "python -m openapi_server.db init && uvicorn openapi_server.main:app --host 0.0.0.0 --port 8080"
     environment:
-      JWT_SECRET: ${JWT_SECRET:-dev-only-secret-change-me-in-production-please}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env (see .env.example)}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://tickets:${POSTGRES_PASSWORD:-tickets}@postgres:5432/tickets}
+      ORDER_HOLD_MINUTES: ${ORDER_HOLD_MINUTES:-10}
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
 
   postgres:
     image: postgres:16
     environment:
       POSTGRES_USER: tickets
-      POSTGRES_PASSWORD: tickets
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-tickets}
       POSTGRES_DB: tickets
+    ports:
+      # Published on localhost only, so tests can run from the host.
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tickets -d tickets"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
 
   redis:
     image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # docker compose --profile test run --rm tests
+  # Runs the suite in a container against the compose Postgres (database tickets_test).
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      target: test_runner
+    environment:
+      TEST_DATABASE_URL: postgresql+psycopg://tickets:${POSTGRES_PASSWORD:-tickets}@postgres:5432/tickets_test
+    depends_on:
+      postgres:
+        condition: service_healthy
 
 volumes:
   pgdata:

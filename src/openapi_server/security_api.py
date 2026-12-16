@@ -18,7 +18,7 @@ from fastapi.security.api_key import APIKeyCookie, APIKeyHeader, APIKeyQuery  # 
 
 import jwt
 
-from openapi_server.auth import USERS, decode_access_token
+from openapi_server.auth import decode_access_token, user_exists
 from openapi_server.errors import ApiError
 from openapi_server.models.extra_models import TokenModel
 
@@ -44,7 +44,7 @@ def get_token_bearerAuth(credentials: HTTPAuthorizationCredentials = Depends(bea
         raise ApiError(401, "TOKEN_EXPIRED", "The token has expired. Log in again.")
     except jwt.PyJWTError:
         raise ApiError(401, "INVALID_TOKEN", "The token is invalid.")
-    if payload["sub"] not in USERS:
+    if not user_exists(payload["sub"]):
         raise ApiError(401, "INVALID_TOKEN", "The user for this token no longer exists.")
     return TokenModel(sub=payload["sub"])
 

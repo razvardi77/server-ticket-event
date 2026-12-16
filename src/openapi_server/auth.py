@@ -7,13 +7,18 @@ import hashlib
 import hmac
 import os
 import secrets
-from datetime import datetime, timedelta, timezone
-from typing import Dict
+from datetime import timedelta
+from typing import Optional
 
 import jwt
 from fastapi import APIRouter, status
 from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
+from openapi_server import clock
+from openapi_server.db import transaction
+from openapi_server.db.models import User
 from openapi_server.errors import ApiError
 
 # Set JWT_SECRET in the environment for anything beyond local testing.
@@ -23,9 +28,16 @@ JWT_EXPIRE_MINUTES = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
 
 PBKDF2_ITERATIONS = 600_000
 
-# ---- Demo user store (later this will come from a database) ----
-# username -> "pbkdf2_sha256$<iterations>$<salt hex>$<hash hex>"
-USERS: Dict[str, str] = {}
+
+# ---- User store (users table) ----
+# password_hash = "pbkdf2_sha256$<iterations>$<salt hex>$<hash hex>"
+def get_password_hash(username: str) -> Optional[str]:
+    with transaction() as session:
+        return session.scalar(select(User.password_hash).where(User.username == username))
+
+
+def user_exists(username: str) -> bool:
+    return get_password_hash(username) is not None
 
 
 # ---- Password hashing ----
@@ -45,7 +57,7 @@ def verify_password(password: str, stored: str) -> bool:
 
 # ---- JWT ----
 def create_access_token(username: str) -> str:
-    now = datetime.now(timezone.utc)
+    now = clock.now()
     payload = {"sub": username, "iat": now, "exp": now + timedelta(minutes=JWT_EXPIRE_MINUTES)}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
@@ -75,17 +87,22 @@ class TokenResponse(BaseModel):
 router = APIRouter(tags=["Auth"])
 
 
+# Plain `def` endpoints: FastAPI runs them in its thread pool, so the blocking
+# database calls and the deliberately slow PBKDF2 don't stall the event loop.
 @router.post("/register", status_code=status.HTTP_201_CREATED, response_model=RegisterResponse)
-async def register(body: Credentials) -> RegisterResponse:
-    if body.username in USERS:
+def register(body: Credentials) -> RegisterResponse:
+    password_hash = hash_password(body.password)
+    try:
+        with transaction() as session:
+            session.add(User(username=body.username, password_hash=password_hash, created_at=clock.now()))
+    except IntegrityError:  # the unique constraint, so two racing registrations can't both win
         raise ApiError(409, "USERNAME_TAKEN", f"Username '{body.username}' is already registered.")
-    USERS[body.username] = hash_password(body.password)
     return RegisterResponse(username=body.username)
 
 
 @router.post("/login", response_model=TokenResponse)
-async def login(body: Credentials) -> TokenResponse:
-    stored = USERS.get(body.username)
+def login(body: Credentials) -> TokenResponse:
+    stored = get_password_hash(body.username)
     if stored is None or not verify_password(body.password, stored):
         raise ApiError(401, "INVALID_CREDENTIALS", "Wrong username or password.")
     return TokenResponse(

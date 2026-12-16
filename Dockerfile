@@ -11,17 +11,18 @@ COPY . .
 RUN pip install --no-cache-dir .
 
 
+# The tests need Postgres, so they run when the container starts, not at build time:
+#   docker compose --profile test run --rm tests
 FROM python:3.10 AS test_runner
 WORKDIR /tmp
 COPY --from=builder /venv /venv
 COPY --from=builder /usr/src/app/tests tests
+COPY --from=builder /usr/src/app/requirements-test.txt .
 ENV PATH=/venv/bin:$PATH
 
-# install test dependencies
-RUN pip install pytest
+RUN pip install --no-cache-dir -r requirements-test.txt
 
-# run tests
-RUN pytest tests
+CMD ["pytest", "-q", "tests"]
 
 
 FROM python:3.10 AS service

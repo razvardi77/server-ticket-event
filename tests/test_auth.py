@@ -17,14 +17,14 @@ def test_register_creates_user(client):
     assert r.json() == {"username": "alice"}
 
 
-def test_register_stores_salted_hash_not_password(client):
+def test_register_stores_salted_hash_not_password(client, db):
     client.post("/register", json={"username": "alice", "password": "secret123"})
     client.post("/register", json={"username": "bob", "password": "secret123"})
 
-    stored = auth.USERS["alice"]
+    stored = db.password_hash("alice")
     assert "secret123" not in stored
     assert stored.startswith("pbkdf2_sha256$")
-    assert stored != auth.USERS["bob"]  # same password, different salt
+    assert stored != db.password_hash("bob")  # same password, different salt
 
 
 def test_register_duplicate_username(client):
@@ -46,9 +46,9 @@ def test_register_duplicate_username(client):
         {"password": "secret123"},  # missing username
     ],
 )
-def test_register_rejects_invalid_input(client, body):
+def test_register_rejects_invalid_input(client, db, body):
     assert client.post("/register", json=body).status_code == 422
-    assert auth.USERS == {}
+    assert db.user_count() == 0
 
 
 # ---- POST /login ----
@@ -114,8 +114,8 @@ def test_expired_token(client, monkeypatch):
     assert r.json()["code"] == "TOKEN_EXPIRED"
 
 
-def test_token_for_deleted_user(client, alice):
-    del auth.USERS["alice"]
+def test_token_for_deleted_user(client, alice, db):
+    db.delete_user("alice")
     r = client.get(PROTECTED, headers=alice)
 
     assert r.status_code == 401

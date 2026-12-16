@@ -3,9 +3,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from openapi_server.impl import orders_impl
-from openapi_server.impl.showings_impl import SHOWINGS
 
-# shw_40202: Spirited Away, Cinema City Rishon LeZion, 38.5 ILS, 5x8 hall, every seat free.
+# shw_40202: Spirited Away, Cinema City Rishon LeZion, 38.5 ILS, every seat free.
+# Hall 6 has rows A-H (no I) of 12 seats.
 FREE_SHOWING = "shw_40202"
 PRICE = 38.5
 DETAILS = {"passengerName": "Rami", "contactEmail": "rami@example.com", "paymentToken": "tok_visa"}
@@ -35,12 +35,10 @@ def confirmed_order(client, alice, create_order):
 
 
 @pytest.fixture
-def expired_order(client, alice, create_order, monkeypatch):
-    """An order whose hold ran out the moment it was created."""
-    hold_minutes = orders_impl.HOLD_MINUTES
-    monkeypatch.setattr(orders_impl, "HOLD_MINUTES", 0)
+def expired_order(client, alice, create_order, frozen):
+    """An order whose hold has run out: the clock moved past holdExpiresAt."""
     order = create_order(alice)
-    monkeypatch.setattr(orders_impl, "HOLD_MINUTES", hold_minutes)  # later orders get a normal hold
+    frozen.tick(timedelta(minutes=orders_impl.HOLD_MINUTES, seconds=1))
     return order
 
 
@@ -67,20 +65,21 @@ def test_create_order(client, alice, create_order, seat_status):
         (FREE_SHOWING, [], 400, "INVALID_SEATS"),
         (FREE_SHOWING, ["A1", "A1"], 400, "INVALID_SEATS"),
         (FREE_SHOWING, ["Z1"], 400, "INVALID_SEATS"),
-        (FREE_SHOWING, ["A9"], 400, "INVALID_SEATS"),  # hall is 8 seats wide
-        (FREE_SHOWING, ["F1"], 400, "INVALID_SEATS"),  # hall has rows A-E
+        (FREE_SHOWING, ["A13"], 400, "INVALID_SEATS"),  # hall is 12 seats wide
+        (FREE_SHOWING, ["J1"], 400, "INVALID_SEATS"),  # hall has rows A-H
+        (FREE_SHOWING, ["I1"], 400, "INVALID_SEATS"),  # no row I, like real cinemas
         ("shw_10293", ["A1"], 409, "SEATS_UNAVAILABLE"),  # sold
         ("shw_10293", ["A5"], 409, "SEATS_UNAVAILABLE"),  # permanent demo hold
         ("shw_30101", ["B6"], 409, "SEATS_UNAVAILABLE"),  # sold-out showing
         ("shw_10293", ["C1", "A2"], 409, "SEATS_UNAVAILABLE"),  # one bad seat fails the order
     ],
 )
-def test_create_order_rejected(client, alice, seat_status, showing_id, seats, status, code):
+def test_create_order_rejected(client, alice, seat_status, db, showing_id, seats, status, code):
     r = client.post("/orders", headers=alice, json={"showingId": showing_id, "seats": seats})
 
     assert r.status_code == status
     assert r.json()["code"] == code
-    assert orders_impl.ORDERS == {}
+    assert db.web_order_count() == 0
     if showing_id == "shw_10293":
         assert seat_status("shw_10293", "C1") == "AVAILABLE"  # nothing partially held
 
@@ -93,8 +92,8 @@ def test_create_order_seat_held_by_other_user(client, alice, bob, create_order):
     assert "C3" in r.json()["message"]
 
 
-def test_create_order_for_started_showing(client, alice):
-    next(s for s in SHOWINGS if s["id"] == FREE_SHOWING)["startsAt"] = "2020-01-01T20:00:00+02:00"
+def test_create_order_for_started_showing(client, alice, db):
+    db.set_starts_at(FREE_SHOWING, datetime(2020, 1, 1, 18, 0, tzinfo=timezone.utc))
     r = client.post("/orders", headers=alice, json={"showingId": FREE_SHOWING, "seats": ["A1"]})
 
     assert r.status_code == 400
@@ -282,9 +281,8 @@ def test_cancel_confirmed_order_releases_sold_seats(client, alice, confirmed_ord
     assert all(seat_status(FREE_SHOWING, s) == "AVAILABLE" for s in confirmed_order["seats"])
 
 
-def test_cancel_confirmed_order_after_showing_started(client, alice, confirmed_order, seat_status):
-    order = orders_impl.ORDERS[confirmed_order["id"]]["order"]
-    order.showing.starts_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+def test_cancel_confirmed_order_after_showing_started(client, alice, confirmed_order, seat_status, db):
+    db.set_starts_at(FREE_SHOWING, datetime.now(timezone.utc) - timedelta(minutes=5))
     r = client.delete(f"/orders/{confirmed_order['id']}", headers=alice)
 
     assert r.status_code == 409
