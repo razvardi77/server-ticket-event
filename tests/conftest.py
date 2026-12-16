@@ -22,8 +22,11 @@ from sqlalchemy.engine import make_url
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL", "postgresql+psycopg://tickets:tickets@localhost:5432/tickets_test"
 )
-# Must happen before the app is imported: the engine reads DATABASE_URL.
+# Must happen before the app is imported: the engine reads DATABASE_URL, and the
+# tests expect the default hold time whatever the developer's shell has set.
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
+os.environ.pop("ORDER_HOLD_MINUTES", None)
+os.environ.pop("DOOR_API_KEY", None)
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -73,10 +76,27 @@ def reset_state(database, monkeypatch):
     monkeypatch.setattr(auth, "PBKDF2_ITERATIONS", 1_000)
 
 
+class Clock:
+    """freezegun's tick() on a ticking clock jumps to <start + delta> and drops the
+    real time that already passed, which can land *before* a deadline that was
+    computed from the current time. These methods always move forward from now."""
+
+    def __init__(self, freezer):
+        self._freezer = freezer
+
+    def tick(self, delta) -> None:
+        self._freezer.move_to(datetime.now(timezone.utc) + delta)
+
+    def move_to(self, when) -> None:
+        if isinstance(when, str):
+            when = datetime.fromisoformat(when.replace("Z", "+00:00"))
+        self._freezer.move_to(when)
+
+
 @pytest.fixture(autouse=True)
 def frozen():
-    with freeze_time(FROZEN_NOW, tick=True) as frozen_time:
-        yield frozen_time
+    with freeze_time(FROZEN_NOW, tick=True) as freezer:
+        yield Clock(freezer)
 
 
 @pytest.fixture
@@ -125,6 +145,46 @@ def seat_status(client):
     return _seat_status
 
 
+DOOR_KEY = "test-door-key-0123456789abcdef"
+DETAILS = {"passengerName": "Rami", "contactEmail": "rami@example.com"}
+VISA = {"number": "4242 4242 4242 4242", "expMonth": 12, "expYear": 2030, "cvc": "987"}
+
+
+@pytest.fixture
+def door(monkeypatch) -> dict:
+    """Configures DOOR_API_KEY and returns the scanner's headers."""
+    monkeypatch.setenv("DOOR_API_KEY", DOOR_KEY)
+    return {"X-Door-Key": DOOR_KEY}
+
+
+@pytest.fixture
+def buy(client):
+    """buy(headers, ["A1"]) -> a CONFIRMED order (paid by card) on shw_40202."""
+
+    def _buy(headers, seats=("A1",), showing_id="shw_40202") -> dict:
+        r = client.post("/orders", headers=headers, json={"showingId": showing_id, "seats": list(seats)})
+        assert r.status_code == 201, r.json()
+        order_id = r.json()["id"]
+        assert client.patch(f"/orders/{order_id}", headers=headers, json=DETAILS).status_code == 200
+        r = client.post(f"/orders/{order_id}/confirm", headers=headers, json={"card": VISA})
+        assert r.status_code == 200, r.json()
+        return r.json()
+
+    return _buy
+
+
+@pytest.fixture
+def tickets(client):
+    """tickets(headers, order_id) -> the order's tickets."""
+
+    def _tickets(headers, order_id) -> list:
+        r = client.get(f"/orders/{order_id}/tickets", headers=headers)
+        assert r.status_code == 200, r.json()
+        return r.json()
+
+    return _tickets
+
+
 # ---- Direct database helpers (for setting up and checking state) ----
 class DB:
     @staticmethod
@@ -152,6 +212,24 @@ class DB:
     def set_starts_at(showing_id: str, starts_at: datetime) -> None:
         with transaction() as s:
             s.execute(update(Showing).where(Showing.id == showing_id).values(starts_at=starts_at))
+
+    @staticmethod
+    def order_status(order_id: str) -> str:
+        """Straight from the table: no GET, so no lazy expiry is applied."""
+        with transaction() as s:
+            return s.scalar(select(Order.status).where(Order.id == order_id))
+
+    @staticmethod
+    def all_text() -> str:
+        """Every row of every table as text, for "is this value stored anywhere?" checks."""
+        with transaction() as s:
+            tables = s.scalars(
+                text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+            ).all()
+            return "\n".join(
+                s.scalar(text(f"SELECT coalesce(string_agg(t::text, '\n'), '') FROM {name} t"))
+                for name in tables
+            )
 
     @staticmethod
     def scalar(sql: str, **params):

@@ -120,3 +120,73 @@ def test_showing_id_injection_is_just_an_unknown_id(client, alice, db):
     assert r.status_code == 400
     assert r.json()["code"] == "INVALID_SHOWING"
     assert db.web_order_count() == 0
+
+
+# ---- Tickets belong to the order's owner ----
+@pytest.mark.parametrize("suffix", ["", "/{tid}", "/{tid}/qr"])
+def test_other_users_cannot_see_tickets_or_qr(client, alice, bob, buy, tickets, suffix):
+    order = buy(alice)
+    tid = tickets(alice, order["id"])[0]["id"]
+    url = f"/orders/{order['id']}/tickets" + suffix.format(tid=tid)
+
+    r = client.get(url, headers=bob)
+    assert r.status_code == 404
+    assert r.json()["code"] == "ORDER_NOT_FOUND"
+    assert client.get(url).status_code == 401
+
+
+def test_ticket_id_from_another_order_is_404(client, alice, buy, tickets):
+    first, second = buy(alice, seats=["A1"]), buy(alice, seats=["A2"])
+    other_tid = tickets(alice, second["id"])[0]["id"]
+
+    r = client.get(f"/orders/{first['id']}/tickets/{other_tid}/qr", headers=alice)
+    assert r.status_code == 404
+
+
+# ---- Only scanners with DOOR_API_KEY can validate tickets ----
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {},
+        {"X-Door-Key": "wrong-key"},
+        {"X-Door-Key": ""},
+    ],
+)
+def test_door_rejects_missing_or_wrong_key(client, alice, buy, tickets, door, headers):
+    order = buy(alice)
+    code = tickets(alice, order["id"])[0]["code"]
+    r = client.post("/door/validate", headers=headers, json={"code": code})
+
+    assert r.status_code == 401
+    assert r.json()["code"] == "INVALID_DOOR_KEY"
+    assert tickets(alice, order["id"])[0]["status"] == "VALID"  # nothing was used up
+
+
+def test_regular_user_token_cannot_validate_tickets(client, alice, buy, tickets, door):
+    order = buy(alice)
+    code = tickets(alice, order["id"])[0]["code"]
+    r = client.post("/door/validate", headers=alice, json={"code": code})
+
+    assert r.status_code == 401
+    assert tickets(alice, order["id"])[0]["status"] == "VALID"
+
+
+def test_door_is_disabled_without_a_configured_key(client, monkeypatch):
+    monkeypatch.delenv("DOOR_API_KEY", raising=False)
+    r = client.post("/door/validate", headers={"X-Door-Key": ""}, json={"code": "X"})
+
+    assert r.status_code == 503
+    assert r.json()["code"] == "DOOR_SCANNING_DISABLED"
+
+
+def test_another_users_idempotency_key_never_replays_their_order(client, alice, bob):
+    mine = client.post(
+        "/orders", headers={**alice, "Idempotency-Key": "k"}, json={"showingId": SHOWING, "seats": ["A1"]}
+    ).json()
+    theirs = client.post(
+        "/orders", headers={**bob, "Idempotency-Key": "k"}, json={"showingId": SHOWING, "seats": ["A1"]}
+    )
+
+    assert theirs.status_code == 409  # a fresh request for a seat that's held - not alice's order
+    assert theirs.json()["code"] == "SEATS_UNAVAILABLE"
+    assert mine["id"] not in theirs.text

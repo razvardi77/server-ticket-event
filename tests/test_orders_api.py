@@ -54,7 +54,7 @@ def test_create_order(client, alice, create_order, seat_status):
     assert order["totalPrice"] == 2 * PRICE
     assert order["currency"] == "ILS"
     hold = _parse(order["holdExpiresAt"]) - _parse(order["createdAt"])
-    assert hold == timedelta(minutes=orders_impl.HOLD_MINUTES)
+    assert hold == timedelta(minutes=orders_impl.HOLD_MINUTES) == timedelta(minutes=7)
     assert seat_status(FREE_SHOWING, "B3") == seat_status(FREE_SHOWING, "B4") == "HELD"
 
 
@@ -240,16 +240,35 @@ def test_confirm_incomplete_order(client, alice, create_order, missing):
     assert missing in r.json()["message"]
 
 
-@pytest.mark.parametrize("token", ["tok_chargeDeclined", "4111111111111111"])
-def test_confirm_payment_declined(client, alice, create_order, seat_status, token):
+@pytest.mark.parametrize(
+    "token", ["tok_chargeDeclined", "tok_chargeDeclinedInsufficientFunds", "tok_chargeDeclinedExpiredCard"]
+)
+def test_confirm_payment_declined(client, alice, bob, create_order, seat_status, token):
+    """A decline cancels the order and frees its seats at once; no retry on that order."""
     order = create_order(alice, seats=["A1"])
     client.patch(f"/orders/{order['id']}", headers=alice, json={**DETAILS, "paymentToken": token})
     r = client.post(f"/orders/{order['id']}/confirm", headers=alice)
 
     assert r.status_code == 402
     assert r.json()["code"] == "PAYMENT_DECLINED"
-    assert client.get(f"/orders/{order['id']}", headers=alice).json()["status"] == "PENDING"
-    assert seat_status(FREE_SHOWING, "A1") == "HELD"
+    assert client.get(f"/orders/{order['id']}", headers=alice).json()["status"] == "CANCELLED"
+    assert seat_status(FREE_SHOWING, "A1") == "AVAILABLE"
+    # Someone else can book the seat straight away...
+    create_order(bob, seats=["A1"])
+    # ...and the declined order can't be retried.
+    retry = client.post(f"/orders/{order['id']}/confirm", headers=alice)
+    assert retry.status_code == 409
+    assert retry.json()["code"] == "ORDER_NOT_PENDING"
+
+
+def test_patch_rejects_card_number_as_payment_token(client, alice, create_order, db):
+    order = create_order(alice)
+    r = client.patch(f"/orders/{order['id']}", headers=alice, json={"paymentToken": "4111111111111111"})
+
+    assert r.status_code == 400
+    assert r.json()["code"] == "INVALID_PAYMENT_TOKEN"
+    assert "4111111111111111" not in r.text
+    assert client.get(f"/orders/{order['id']}", headers=alice).json()["paymentToken"] is None
 
 
 def test_confirm_twice(client, alice, confirmed_order):

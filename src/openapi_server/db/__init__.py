@@ -42,10 +42,24 @@ def _session_factory() -> sessionmaker:
 @contextmanager
 def transaction() -> Iterator[Session]:
     """One session, one transaction: commit on success, roll back on any exception
-    (including ApiError, so a rejected request never leaves partial writes)."""
+    (including ApiError, so a rejected request never leaves partial writes).
+
+    Exception: an ApiError raised with commit_first=True is re-raised only AFTER
+    the transaction commits, for failures whose side effects must persist."""
+    from openapi_server.errors import ApiError
+
     session: Session = _session_factory()()
+    deferred = None
     try:
         with session.begin():
-            yield session
+            try:
+                yield session
+            except ApiError as exc:
+                if not exc.commit_first:
+                    raise
+                session.flush()
+                deferred = exc
+        if deferred is not None:
+            raise deferred
     finally:
         session.close()

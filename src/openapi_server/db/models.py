@@ -29,6 +29,7 @@ from sqlalchemy import (
     UniqueConstraint,
     text,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 # Deterministic constraint names, so migrations can refer to them.
@@ -44,6 +45,7 @@ ORDER_STATUSES = ("PENDING", "CONFIRMED", "CANCELLED", "EXPIRED")
 # HELD: in a PENDING order (the lock itself lives in `holds`)
 # SOLD: paid for; RELEASED: the order was cancelled or expired
 ORDER_SEAT_STATUSES = ("HELD", "SOLD", "RELEASED")
+PAYMENT_STATUSES = ("APPROVED", "DECLINED")
 
 TZ = DateTime(timezone=True)
 
@@ -215,3 +217,77 @@ class Hold(Base):
             "(order_id IS NULL) = (expires_at IS NULL)", name="demo_hold_is_permanent"
         ),
     )
+
+
+class Payment(Base):
+    """One charge attempt against the (mock) payment gateway.
+
+    Card data is limited to brand + last 4 digits; the check constraint makes
+    it impossible to store anything longer. The number and CVC are never kept."""
+
+    __tablename__ = "payments"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
+    status: Mapped[str] = mapped_column(String(16))
+    amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))
+    currency: Mapped[str] = mapped_column(String(3))
+    payment_token: Mapped[str] = mapped_column(String(200))
+    charge_id: Mapped[Optional[str]] = mapped_column(String(64))
+    decline_code: Mapped[Optional[str]] = mapped_column(String(64))
+    card_brand: Mapped[Optional[str]] = mapped_column(String(16))
+    card_last4: Mapped[Optional[str]] = mapped_column(String(4))
+    created_at: Mapped[datetime] = mapped_column(TZ)
+
+    __table_args__ = (
+        CheckConstraint(_in("status", PAYMENT_STATUSES), name="status"),
+        CheckConstraint("card_last4 ~ '^[0-9]{4}$'", name="last4_is_four_digits"),
+        CheckConstraint(
+            "(status = 'APPROVED') = (charge_id IS NOT NULL)", name="approved_has_charge"
+        ),
+    )
+
+
+class IdempotencyKey(Base):
+    """A client-chosen Idempotency-Key and the response it produced.
+
+    The row is written in the SAME transaction as the work it protects, so a
+    concurrent duplicate blocks on the unique index until the first request
+    commits, then replays its response. request_hash is an HMAC (keyed with a
+    server secret) of method + path + body, so card data can't be recovered."""
+
+    __tablename__ = "idempotency_keys"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    key: Mapped[str] = mapped_column(String(255))
+    request_hash: Mapped[str] = mapped_column(String(64))
+    status_code: Mapped[Optional[int]] = mapped_column(Integer)
+    response_body: Mapped[Optional[dict]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(TZ)
+
+    __table_args__ = (UniqueConstraint("user_id", "key"),)
+
+
+class Ticket(Base):
+    """One ticket per sold seat.
+
+    `id` is the public handle used in URLs; `code` is the secret printed in the
+    QR code and is never put in a URL (URLs end up in access logs). A ticket is
+    valid while its order_seat is SOLD: cancelling the order voids it."""
+
+    __tablename__ = "tickets"
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    code: Mapped[str] = mapped_column(String(64), unique=True)
+    order_id: Mapped[str] = mapped_column(ForeignKey("orders.id", ondelete="CASCADE"), index=True)
+    order_seat_id: Mapped[int] = mapped_column(
+        ForeignKey("order_seats.id", ondelete="CASCADE"), unique=True
+    )
+    showing_id: Mapped[str] = mapped_column(ForeignKey("showings.id"))
+    seat_id: Mapped[int] = mapped_column(ForeignKey("seats.id"))
+    issued_at: Mapped[datetime] = mapped_column(TZ)
+    used_at: Mapped[Optional[datetime]] = mapped_column(TZ)
+
+    order_seat: Mapped[OrderSeat] = relationship()
+    seat: Mapped[Seat] = relationship()

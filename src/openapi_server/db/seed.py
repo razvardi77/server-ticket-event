@@ -224,7 +224,9 @@ def seed_if_empty(session: Session) -> bool:
 
 
 CATALOG_TABLES = ("movies", "halls", "seats", "showings")
-SALES_TABLES = ("users", "orders", "order_seats", "holds")
+SALES_TABLES = (
+    "users", "orders", "order_seats", "holds", "payments", "idempotency_keys", "tickets",
+)
 _catalog_fingerprint: Dict[str, str] = {}
 
 

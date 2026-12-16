@@ -18,6 +18,8 @@ from openapi_server.apis.orders_api import router as OrdersApiRouter
 from openapi_server.apis.showings_api import router as ShowingsApiRouter
 from openapi_server.auth import router as AuthRouter
 from openapi_server.errors import register_error_handlers
+from openapi_server.tickets import door_router as DoorRouter
+from openapi_server.tickets import router as TicketsRouter
 
 app = FastAPI(
     title=" Event Ticket API",
@@ -31,3 +33,5 @@ register_error_handlers(app)
 app.include_router(AuthRouter)
 app.include_router(OrdersApiRouter)
 app.include_router(ShowingsApiRouter)
+app.include_router(TicketsRouter)
+app.include_router(DoorRouter)

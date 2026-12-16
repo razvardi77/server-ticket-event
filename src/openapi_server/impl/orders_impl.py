@@ -14,12 +14,15 @@
 # "are these seats free?" check can't go stale before the write. The unique
 # constraints on holds and on sold order_seats back this up at the database level.
 
+import base64
 import os
+import re
 import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import List, Optional
+from typing import Any, List, Optional, Tuple
 
+from fastapi import Response
 from pydantic import validate_email
 from pydantic_core import PydanticCustomError
 from sqlalchemy import delete, select
@@ -27,11 +30,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
-from openapi_server import clock
+from openapi_server import clock, idempotency
 from openapi_server.apis.orders_api_base import BaseOrdersApi
 from openapi_server.db import transaction
-from openapi_server.db.models import Hold, Order, OrderSeat, Seat, Showing, User
+from openapi_server.db.models import Hold, Order, OrderSeat, Payment, Seat, Showing, Ticket, User
 from openapi_server.errors import ApiError
+from openapi_server.payments import GATEWAY, TOKEN_PATTERN, ConfirmRequest
 from openapi_server.impl.showings_impl import (
     held_seats,
     showing_query,
@@ -42,10 +46,7 @@ from openapi_server.models.order import Order as OrderModel
 from openapi_server.models.order_create_request import OrderCreateRequest
 from openapi_server.models.order_patch_request import OrderPatchRequest
 
-HOLD_MINUTES = int(os.environ.get("ORDER_HOLD_MINUTES", "10"))
-
-# Demo payment gateway: this token is declined, like Stripe's test token of the same name.
-DECLINED_TOKEN = "tok_chargeDeclined"
+HOLD_MINUTES = int(os.environ.get("ORDER_HOLD_MINUTES", "7"))
 
 _ORDER_LOAD = (
     selectinload(Order.seats).joinedload(OrderSeat.seat),
@@ -114,8 +115,11 @@ def _locked_order(session: Session, order_id: str, username: str, now: datetime)
 
 
 def _require_pending(order: Order) -> None:
+    # commit_first: if _locked_order just expired the order, that sticks.
     if order.status != "PENDING":
-        raise ApiError(409, "ORDER_NOT_PENDING", f"Order is {order.status}, not PENDING.")
+        raise ApiError(
+            409, "ORDER_NOT_PENDING", f"Order is {order.status}, not PENDING.", commit_first=True
+        )
 
 
 def _flush_or_conflict(session: Session) -> None:
@@ -206,34 +210,64 @@ def to_api(order: Order) -> OrderModel:
     )
 
 
+def _user_id(session: Session, username: str) -> int:
+    return session.scalar(select(User.id).where(User.username == username))
+
+
+def _new_ticket_code() -> str:
+    """160 random bits as 32 base32 characters (A-Z, 2-7): unguessable, and in
+    QR alphanumeric mode, so the code stays small and scans easily."""
+    return base64.b32encode(secrets.token_bytes(20)).decode()
+
+
+def _issue_tickets(session: Session, order: Order, now: datetime) -> None:
+    session.add_all(
+        Ticket(
+            id=f"tkt_{secrets.token_hex(8)}",
+            code=_new_ticket_code(),
+            order_id=order.id,
+            order_seat_id=order_seat.id,
+            showing_id=order.showing_id,
+            seat_id=order_seat.seat_id,
+            issued_at=now,
+        )
+        for order_seat in order.seats
+    )
+
+
 # ---- Sync implementations (run in the thread pool) ----
-def create_order(req: OrderCreateRequest, username: str) -> OrderModel:
+def create_order(req: OrderCreateRequest, username: str, idem_key: Optional[str] = None) -> Tuple[Any, bool]:
     now = clock.now()
     with transaction() as session:
-        user_id = session.scalar(select(User.id).where(User.username == username))
-        showing = _lock_showing(session, req.showing_id)
-        if showing is None:
-            raise ApiError(400, "INVALID_SHOWING", f"No showing with id '{req.showing_id}'.")
-        if showing.starts_at <= now:
-            raise ApiError(400, "SHOWING_STARTED", "This showing has already started.")
-        seats = _resolve_seats(session, showing, req.seats)
-        _ensure_free(session, showing.id, seats, now)
+        user_id = _user_id(session, username)
+        fingerprint = idempotency.request_hash("POST", "/orders", req)
 
-        order = Order(
-            id=f"ord_{secrets.token_hex(6)}",
-            user_id=user_id,
-            showing=showing,
-            status="PENDING",
-            total_price=_total(showing, len(seats)),
-            currency=showing.currency,
-            created_at=now,
-            hold_expires_at=now + timedelta(minutes=HOLD_MINUTES),
-            seats=[OrderSeat(seat=seat, status="HELD") for seat in seats],
-        )
-        session.add(order)
-        _flush_or_conflict(session)
-        _hold(session, order, seats, now)
-        return to_api(order)
+        def work() -> OrderModel:
+            showing = _lock_showing(session, req.showing_id)
+            if showing is None:
+                raise ApiError(400, "INVALID_SHOWING", f"No showing with id '{req.showing_id}'.")
+            if showing.starts_at <= now:
+                raise ApiError(400, "SHOWING_STARTED", "This showing has already started.")
+            seats = _resolve_seats(session, showing, req.seats)
+            _ensure_free(session, showing.id, seats, now)
+
+            order = Order(
+                id=f"ord_{secrets.token_hex(6)}",
+                user_id=user_id,
+                showing=showing,
+                status="PENDING",
+                total_price=_total(showing, len(seats)),
+                currency=showing.currency,
+                created_at=now,
+                hold_expires_at=now + timedelta(minutes=HOLD_MINUTES),
+                seats=[OrderSeat(seat=seat, status="HELD") for seat in seats],
+            )
+            session.add(order)
+            _flush_or_conflict(session)
+            _hold(session, order, seats, now)
+            return to_api(order)
+
+        return idempotency.run(session, user_id, idem_key, fingerprint, 201, work)
 
 
 def get_order(order_id: str, username: str) -> OrderModel:
@@ -263,6 +297,14 @@ def patch_order(order_id: str, req: OrderPatchRequest, username: str) -> OrderMo
                 validate_email(req.contact_email)
             except PydanticCustomError:
                 raise ApiError(400, "INVALID_EMAIL", f"'{req.contact_email}' is not a valid email address.")
+        if req.payment_token is not None and not re.fullmatch(TOKEN_PATTERN, req.payment_token):
+            # Never echo the value back: it may be a pasted card number.
+            raise ApiError(
+                400,
+                "INVALID_PAYMENT_TOKEN",
+                "paymentToken must be a gateway token (tok_...). Never send a card number here; "
+                "send card details to POST /orders/{orderId}/confirm instead.",
+            )
 
         if seats is not None:
             new_ids = {seat.id for seat in seats}
@@ -284,44 +326,93 @@ def patch_order(order_id: str, req: OrderPatchRequest, username: str) -> OrderMo
         return to_api(order)
 
 
-def confirm_order(order_id: str, username: str) -> OrderModel:
-    """Charge the payment token and sell the seats."""
+def confirm_order(
+    order_id: str, username: str, req: Optional[ConfirmRequest] = None, idem_key: Optional[str] = None
+) -> Tuple[Any, bool]:
+    """Checkout: charge the card (or the PATCHed token) and turn the hold into a sale.
+
+    Declined -> the order is CANCELLED and its seats released, committed BEFORE
+    the 402 goes out, so the seats are back on sale immediately. Retrying needs
+    a new order. Missing details (409) and malformed cards (400) change nothing."""
     now = clock.now()
+    card = req.card if req else None
     with transaction() as session:
-        order = _locked_order(session, order_id, username, now)
-        _require_pending(order)
+        user_id = _user_id(session, username)
+        fingerprint = idempotency.request_hash("POST", f"/orders/{order_id}/confirm", req)
 
-        missing = [
-            name
-            for name, value in [
-                ("passengerName", order.passenger_name),
-                ("contactEmail", order.contact_email),
-                ("paymentToken", order.payment_token),
+        def work() -> OrderModel:
+            order = _locked_order(session, order_id, username, now)
+            _require_pending(order)  # an expired hold is rejected here, before any charge
+
+            missing = [
+                name
+                for name, value in [
+                    ("passengerName", order.passenger_name),
+                    ("contactEmail", order.contact_email),
+                    ("paymentToken", order.payment_token or card),
+                ]
+                if not value
             ]
-            if not value
-        ]
-        if missing:
-            raise ApiError(409, "ORDER_INCOMPLETE", f"Set {', '.join(missing)} with PATCH before confirming.")
+            if missing:
+                raise ApiError(
+                    409,
+                    "ORDER_INCOMPLETE",
+                    f"Set {', '.join(missing)} with PATCH (or send card details) before confirming.",
+                )
 
-        # Stand-in for the payment gateway call.
-        if order.payment_token == DECLINED_TOKEN or not order.payment_token.startswith("tok_"):
-            raise ApiError(402, "PAYMENT_DECLINED", "The payment gateway declined the charge.")
+            # The holds must still be ours (they are, unless something bypassed the lock).
+            seat_ids = [order_seat.seat_id for order_seat in order.seats]
+            still_held = session.scalars(
+                select(Hold.seat_id).where(Hold.order_id == order.id, Hold.seat_id.in_(seat_ids))
+            ).all()
+            if len(still_held) != len(seat_ids):
+                raise ApiError(409, "SEATS_UNAVAILABLE", "The hold on one or more seats was lost.")
 
-        # The holds must still be ours (they are, unless something bypassed the lock).
-        seat_ids = [order_seat.seat_id for order_seat in order.seats]
-        still_held = session.scalars(
-            select(Hold.seat_id).where(Hold.order_id == order.id, Hold.seat_id.in_(seat_ids))
-        ).all()
-        if len(still_held) != len(seat_ids):
-            raise ApiError(409, "SEATS_UNAVAILABLE", "The hold on one or more seats was lost.")
+            if card is not None:
+                result = GATEWAY.charge_card(card, order.total_price, order.currency, now)
+            else:
+                result = GATEWAY.charge_token(order.payment_token, order.total_price, order.currency)
+            order.payment_token = result.token
+            session.add(
+                Payment(
+                    id=f"pay_{secrets.token_hex(8)}",
+                    order_id=order.id,
+                    status="APPROVED" if result.approved else "DECLINED",
+                    amount=order.total_price,
+                    currency=order.currency,
+                    payment_token=result.token,
+                    charge_id=result.charge_id,
+                    decline_code=result.decline_code,
+                    card_brand=result.brand,
+                    card_last4=result.last4,
+                    created_at=now,
+                )
+            )
+            session.execute(delete(Hold).where(Hold.order_id == order.id))
 
-        session.execute(delete(Hold).where(Hold.order_id == order.id))
-        for order_seat in order.seats:
-            order_seat.status = "SOLD"
-        order.status = "CONFIRMED"
-        order.confirmed_at = now
-        _flush_or_conflict(session)
-        return to_api(order)
+            if not result.approved:
+                for order_seat in order.seats:
+                    order_seat.status = "RELEASED"
+                order.status = "CANCELLED"
+                order.cancelled_at = now
+                raise ApiError(
+                    402,
+                    "PAYMENT_DECLINED",
+                    f"The payment gateway declined the charge ({result.decline_code}). "
+                    "The order was cancelled and its seats released; create a new order to try again.",
+                    commit_first=True,
+                )
+
+            for order_seat in order.seats:
+                order_seat.status = "SOLD"
+            order.status = "CONFIRMED"
+            order.confirmed_at = now
+            _flush_or_conflict(session)
+            _issue_tickets(session, order, now)
+            session.flush()
+            return to_api(order)
+
+        return idempotency.run(session, user_id, idem_key, fingerprint, 200, work)
 
 
 def cancel_order(order_id: str, username: str) -> None:
@@ -335,22 +426,43 @@ def cancel_order(order_id: str, username: str) -> None:
         elif order.status == "CONFIRMED":
             if order.showing.starts_at <= now:
                 raise ApiError(409, "ORDER_NOT_CANCELLABLE", "The showing has already started.")
+            used = session.scalar(
+                select(Ticket.id).where(Ticket.order_id == order.id, Ticket.used_at.is_not(None)).limit(1)
+            )
+            if used:
+                raise ApiError(409, "ORDER_NOT_CANCELLABLE", "A ticket of this order was already scanned at the door.")
             # Stand-in for the payment gateway refund call.
         else:
-            raise ApiError(409, "ORDER_NOT_CANCELLABLE", f"Order is already {order.status}.")
+            raise ApiError(
+                409, "ORDER_NOT_CANCELLABLE", f"Order is already {order.status}.", commit_first=True
+            )
 
         for order_seat in order.seats:
-            order_seat.status = "RELEASED"
+            order_seat.status = "RELEASED"  # this also voids the order's tickets
         order.status = "CANCELLED"
         order.cancelled_at = now
+
+
+def _reply(response: Response, result: Tuple[Any, bool]) -> Any:
+    body, replayed = result
+    if replayed:
+        response.headers[idempotency.REPLAYED_HEADER] = "true"
+    return body
 
 
 # ---- The implementation ----
 class OrdersImpl(BaseOrdersApi):
 
-    async def orders_post(self, order_create_request: OrderCreateRequest, username: str) -> OrderModel:
+    async def orders_post(
+        self,
+        order_create_request: OrderCreateRequest,
+        username: str,
+        idempotency_key: Optional[str] = None,
+        response: Optional[Response] = None,
+    ) -> OrderModel:
         """POST /orders - create a PENDING order and hold its seats."""
-        return await run_in_threadpool(create_order, order_create_request, username)
+        result = await run_in_threadpool(create_order, order_create_request, username, idempotency_key)
+        return _reply(response or Response(), result)
 
     async def orders_order_id_get(self, orderId: str, username: str) -> OrderModel:
         """GET /orders/{orderId}"""
@@ -362,9 +474,17 @@ class OrdersImpl(BaseOrdersApi):
         """PATCH /orders/{orderId} - change only the fields that were sent."""
         return await run_in_threadpool(patch_order, orderId, order_patch_request, username)
 
-    async def orders_order_id_confirm_post(self, orderId: str, username: str) -> OrderModel:
-        """POST /orders/{orderId}/confirm - charge the payment token and sell the seats."""
-        return await run_in_threadpool(confirm_order, orderId, username)
+    async def orders_order_id_confirm_post(
+        self,
+        orderId: str,
+        username: str,
+        confirm_request: Optional[ConfirmRequest] = None,
+        idempotency_key: Optional[str] = None,
+        response: Optional[Response] = None,
+    ) -> OrderModel:
+        """POST /orders/{orderId}/confirm - checkout: charge and sell the seats."""
+        result = await run_in_threadpool(confirm_order, orderId, username, confirm_request, idempotency_key)
+        return _reply(response or Response(), result)
 
     async def orders_order_id_delete(self, orderId: str, username: str) -> None:
         """DELETE /orders/{orderId} - cancel; refunds a CONFIRMED order."""

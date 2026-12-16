@@ -22,15 +22,24 @@ from fastapi import (  # noqa: F401
     status,
 )
 
-from typing import Any
+from typing import Any, Optional
 from openapi_server.models.error import Error
 from openapi_server.models.order import Order
 from openapi_server.models.order_create_request import OrderCreateRequest
 from openapi_server.models.order_patch_request import OrderPatchRequest
 from openapi_server.models.extra_models import TokenModel  # noqa: F401
+from openapi_server.payments import ConfirmRequest
 from openapi_server.security_api import get_token_bearerAuth
 
 router = APIRouter()
+
+IDEMPOTENCY_KEY = Header(
+    None,
+    alias="Idempotency-Key",
+    max_length=255,
+    description="Optional. Repeating a request with the same key (and the same body) "
+    "returns the original response instead of doing the work twice.",
+)
 
 ns_pkg = openapi_server.impl
 for _, name, _ in pkgutil.iter_modules(ns_pkg.__path__, ns_pkg.__name__ + "."):
@@ -50,7 +59,9 @@ for _, name, _ in pkgutil.iter_modules(ns_pkg.__path__, ns_pkg.__name__ + "."):
     response_model_by_alias=True,
 )
 async def orders_post(
+    response: Response,
     order_create_request: OrderCreateRequest = Body(..., description=""),
+    idempotency_key: Optional[str] = IDEMPOTENCY_KEY,
     token_bearerAuth: TokenModel = Security(
         get_token_bearerAuth
     ),
@@ -58,7 +69,9 @@ async def orders_post(
     """Creates the order and references the showing by id. Theater name, location, date and time are NOT sent here - they are read from the showing on the server. The response includes holdExpiresAt. """
     if not BaseOrdersApi.subclasses:
         raise HTTPException(status_code=500, detail="Not implemented")
-    return await BaseOrdersApi.subclasses[0]().orders_post(order_create_request, token_bearerAuth.sub)
+    return await BaseOrdersApi.subclasses[0]().orders_post(
+        order_create_request, token_bearerAuth.sub, idempotency_key, response
+    )
 
 
 @router.get(
@@ -135,20 +148,26 @@ async def orders_order_id_patch(
     "/orders/{orderId}/confirm",
     responses={
         200: {"model": Order, "description": "Order confirmed"},
-        402: {"description": "Payment declined by the payment gateway"},
-        409: {"description": "Order is not PENDING, or the hold has already expired"},
+        400: {"model": Error, "description": "Malformed card details (order stays PENDING)"},
+        402: {"model": Error, "description": "Payment declined: the order is CANCELLED and its seats released"},
+        409: {"description": "Order is not PENDING, details are missing, or the Idempotency-Key was used for another request"},
     },
     tags=["Orders"],
     summary="Confirm the order",
     response_model_by_alias=True,
 )
 async def orders_order_id_confirm_post(
+    response: Response,
     orderId: str = Path(..., description=""),
+    confirm_request: Optional[ConfirmRequest] = Body(None),
+    idempotency_key: Optional[str] = IDEMPOTENCY_KEY,
     token_bearerAuth: TokenModel = Security(
         get_token_bearerAuth
     ),
 ) -> Order:
-    """Finalizes a PENDING order. The server charges the saved payment token through the payment gateway; the gateway and the card companies decide whether the card is valid. On success the status becomes CONFIRMED and the tickets are issued. """
+    """Checkout. Charges the card sent in the body, or else the paymentToken saved with PATCH, through the (mock) payment gateway. On success the status becomes CONFIRMED and one ticket per seat is issued (GET /orders/{orderId}/tickets). On a decline the order is CANCELLED and its seats are released at once. The card number and CVC are never stored: only the brand, the last 4 digits and a token. """
     if not BaseOrdersApi.subclasses:
         raise HTTPException(status_code=500, detail="Not implemented")
-    return await BaseOrdersApi.subclasses[0]().orders_order_id_confirm_post(orderId, token_bearerAuth.sub)
+    return await BaseOrdersApi.subclasses[0]().orders_order_id_confirm_post(
+        orderId, token_bearerAuth.sub, confirm_request, idempotency_key, response
+    )
