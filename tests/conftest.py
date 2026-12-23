@@ -27,6 +27,7 @@ TEST_DATABASE_URL = os.environ.get(
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.pop("ORDER_HOLD_MINUTES", None)
 os.environ.pop("DOOR_API_KEY", None)
+os.environ.pop("CANCEL_CUTOFF_HOURS", None)
 os.environ["DEMO_ANCHOR_DATE"] = "2027-01-29"  # puts the demo showings in February 2027
 
 from fastapi import FastAPI  # noqa: E402

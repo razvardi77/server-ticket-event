@@ -141,6 +141,7 @@ paths:
     delete:
       description: |
         A deliberate cancellation by the user. Releases the seats and triggers a refund if the order was already paid. This is NOT the same as a hold that simply expired.
+        Cancelling closes 3 hours before the showing starts: from then until the showing ends the answer is 423 `ORDER_LOCKED`.
       parameters:
       - explode: false
         in: path
@@ -159,7 +160,19 @@ paths:
                 $ref: "#/components/schemas/Error"
           description: Resource not found
         "409":
-          description: Order can no longer be cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+          description: "Order can no longer be cancelled: already cancelled or expired,\
+            \ a ticket was scanned, or the showing has ended"
+        "423":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+          description: "Locked: less than 3 hours before the showing starts, or it\
+            \ is playing"
       security:
       - bearerAuth: []
       summary: Cancel an order

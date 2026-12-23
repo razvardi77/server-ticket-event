@@ -6,7 +6,8 @@
 # Lifecycle: PENDING (seats held) -> CONFIRMED (seats sold)
 #                                 -> CANCELLED (DELETE, seats released)
 #                                 -> EXPIRED (hold ran out, seats released - no request needed)
-# A CONFIRMED order can still be cancelled (refund) until the showing starts.
+# An order can be cancelled (a CONFIRMED one is refunded) only until
+# CANCEL_CUTOFF_HOURS before the showing starts.
 #
 # Concurrency: every request that changes seat state runs in ONE transaction that
 # starts by locking the showing row (SELECT ... FOR NO KEY UPDATE). Requests for
@@ -21,6 +22,7 @@ import secrets
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from fastapi import Response
 from pydantic import validate_email
@@ -47,6 +49,8 @@ from openapi_server.models.order_create_request import OrderCreateRequest
 from openapi_server.models.order_patch_request import OrderPatchRequest
 
 HOLD_MINUTES = int(os.environ.get("ORDER_HOLD_MINUTES", "7"))
+# Cancelling (and refunding) closes this long before the showing starts.
+CANCEL_CUTOFF_HOURS = float(os.environ.get("CANCEL_CUTOFF_HOURS", "3"))
 
 _ORDER_LOAD = (
     selectinload(Order.seats).joinedload(OrderSeat.seat),
@@ -445,26 +449,42 @@ def confirm_order(
         return idempotency.run(session, user_id, idem_key, fingerprint, 200, work)
 
 
+def _require_cancellable_time(order: Order, now: datetime) -> None:
+    """423 from CANCEL_CUTOFF_HOURS before the showing until it ends, 409 after that."""
+    starts_at = order.showing_starts_at
+    ends_at = starts_at + timedelta(minutes=order.showing.movie.duration_minutes)
+    if now >= ends_at:
+        raise ApiError(409, "ORDER_NOT_CANCELLABLE", "The showing has ended.")
+    if now >= starts_at - timedelta(hours=CANCEL_CUTOFF_HOURS):
+        local_end = ends_at.astimezone(ZoneInfo(order.showing.hall.timezone))
+        raise ApiError(
+            423,
+            "ORDER_LOCKED",
+            f"Orders for this showing are locked from {CANCEL_CUTOFF_HOURS:g} hours before it "
+            f"starts until it ends at {local_end.isoformat()}.",
+        )
+
+
 def cancel_order(order_id: str, username: str) -> None:
-    """Cancel; refunds a CONFIRMED order if the showing hasn't started."""
+    """Cancel; refunds a CONFIRMED order. Closed near the showing's start."""
     with transaction() as session:
         order, now = _locked_order(session, order_id, username)
 
+        if order.status not in ("PENDING", "CONFIRMED"):
+            raise ApiError(
+                409, "ORDER_NOT_CANCELLABLE", f"Order is already {order.status}.", commit_first=True
+            )
+        _require_cancellable_time(order, now)
+
         if order.status == "PENDING":
             session.execute(delete(Hold).where(Hold.order_id == order.id))
-        elif order.status == "CONFIRMED":
-            if order.showing_starts_at <= now:
-                raise ApiError(409, "ORDER_NOT_CANCELLABLE", "The showing has already started.")
+        else:
             used = session.scalar(
                 select(Ticket.id).where(Ticket.order_id == order.id, Ticket.used_at.is_not(None)).limit(1)
             )
             if used:
                 raise ApiError(409, "ORDER_NOT_CANCELLABLE", "A ticket of this order was already scanned at the door.")
             # Stand-in for the payment gateway refund call.
-        else:
-            raise ApiError(
-                409, "ORDER_NOT_CANCELLABLE", f"Order is already {order.status}.", commit_first=True
-            )
 
         for order_seat in order.seats:
             order_seat.status = "RELEASED"  # this also voids the order's tickets

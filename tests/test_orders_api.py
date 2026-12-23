@@ -300,13 +300,40 @@ def test_cancel_confirmed_order_releases_sold_seats(client, alice, confirmed_ord
     assert all(seat_status(FREE_SHOWING, s) == "AVAILABLE" for s in confirmed_order["seats"])
 
 
-def test_cancel_confirmed_order_after_showing_started(client, alice, confirmed_order, seat_status, db):
-    db.set_order_starts_at(confirmed_order["id"], datetime.now(timezone.utc) - timedelta(minutes=5))
-    r = client.delete(f"/orders/{confirmed_order['id']}", headers=alice)
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize(
+    "starts_in, status, code",
+    [
+        (timedelta(hours=3, minutes=1), 204, None),
+        (timedelta(hours=2, minutes=59), 423, "ORDER_LOCKED"),
+        (timedelta(minutes=-5), 423, "ORDER_LOCKED"),  # playing
+        (timedelta(minutes=-126), 409, "ORDER_NOT_CANCELLABLE"),  # ended: the movie runs 125 minutes
+    ],
+)
+def test_cancel_closes_three_hours_before_the_showing(
+    client, alice, create_order, seat_status, db, confirmed, starts_in, status, code
+):
+    order = create_order(alice, seats=["C1"])
+    url = f"/orders/{order['id']}"
+    if confirmed:
+        client.patch(url, headers=alice, json=DETAILS)
+        assert client.post(f"{url}/confirm", headers=alice).status_code == 200
+    taken = "SOLD" if confirmed else "HELD"
+    db.set_order_starts_at(order["id"], datetime.now(timezone.utc) + starts_in)
+    r = client.delete(url, headers=alice)
 
-    assert r.status_code == 409
-    assert r.json()["code"] == "ORDER_NOT_CANCELLABLE"
-    assert seat_status(FREE_SHOWING, confirmed_order["seats"][0]) == "SOLD"
+    assert r.status_code == status
+    if code:
+        assert r.json()["code"] == code
+        assert seat_status(FREE_SHOWING, "C1") == taken
+    else:
+        assert seat_status(FREE_SHOWING, "C1") == "AVAILABLE"
+
+
+def test_cancel_lock_does_not_reveal_other_users_orders(client, alice, bob, create_order, db):
+    order = create_order(alice)
+    db.set_order_starts_at(order["id"], datetime.now(timezone.utc) + timedelta(hours=1))
+    assert client.delete(f"/orders/{order['id']}", headers=bob).status_code == 404
 
 
 def test_cancel_twice(client, alice, create_order):

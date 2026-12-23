@@ -102,7 +102,8 @@ async def orders_order_id_get(
     responses={
         204: {"description": "Order cancelled"},
         404: {"model": Error, "description": "Resource not found"},
-        409: {"description": "Order can no longer be cancelled"},
+        409: {"model": Error, "description": "Already cancelled or expired, a ticket was scanned, or the showing has ended"},
+        423: {"model": Error, "description": "Locked: from 3 hours before the showing starts until it ends"},
     },
     tags=["Orders"],
     summary="Cancel an order",

@@ -18,6 +18,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env (see .env.example)}
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://tickets:${POSTGRES_PASSWORD:-tickets}@postgres:5432/tickets}
       ORDER_HOLD_MINUTES: ${ORDER_HOLD_MINUTES:-7}
+      CANCEL_CUTOFF_HOURS: ${CANCEL_CUTOFF_HOURS:-3}
       # Door scanners send it as X-Door-Key; unset = door validation disabled (503).
       DOOR_API_KEY: ${DOOR_API_KEY:-}
     depends_on:
