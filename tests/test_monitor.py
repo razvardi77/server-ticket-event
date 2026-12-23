@@ -186,6 +186,7 @@ def test_dashboard_requests_are_not_recorded(client):
     client.get("/dashboard")
     client.get("/dashboard/api/state")
     client.get("/dashboard/nope")
+    client.get("/favicon.ico")  # browsers ask for it on their own
     assert _state(client)["events"] == []
 
 

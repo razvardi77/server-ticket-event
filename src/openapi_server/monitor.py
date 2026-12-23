@@ -131,7 +131,7 @@ def record(event: dict) -> dict:
 async def record_requests(request: Request, call_next):
     """HTTP middleware: record order changes and every error response."""
     path = request.url.path
-    if path.startswith("/dashboard") or path in ("/", "/docs", "/openapi.json"):
+    if path.startswith("/dashboard") or path in ("/", "/docs", "/openapi.json", "/favicon.ico"):
         return await call_next(request)
 
     is_order_change = path.startswith("/orders") and request.method != "GET"
