@@ -1,11 +1,17 @@
 # Settings come from .env (copy .env.example). Compose reads it automatically.
+
+# A fixed project name, so these containers and this database volume never mix with
+# those of the older branches (project "server") or of ../docker-compose.yml ("eventicket").
+name: eventicket-unified
+
 services:
   service:
     build:
       context: .
       target: service
     ports:
-      - "8080:8080"
+      # This machine only: the dashboard shows usernames and orders.
+      - "127.0.0.1:${SERVICE_PORT:-8080}:8080"
     # Migrate + seed (no-op when already done), then serve.
     command: sh -c "python -m openapi_server.db init && uvicorn openapi_server.main:app --host 0.0.0.0 --port 8080"
     environment:

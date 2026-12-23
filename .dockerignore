@@ -1,0 +1,32 @@
+# Keep the build context to what the image needs. README.md must stay:
+# setup.cfg reads it (long_description = file: README.md).
+
+# Version control, secrets, local environments
+.git
+.gitignore
+.env
+.env.*
+.venv/
+venv/
+env/
+test-env/
+
+# Caches and build output, at any depth (unlike .gitignore, a bare pattern
+# here only matches at the top level)
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+**/.mypy_cache/
+build/
+dist/
+**/*.egg-info/
+
+# Local files and tooling not used in the image
+.openapi-generator/
+.claude/
+*.pptx
+showings.json
+openapi.json
+Dolphin_istruct.txt
+Dockerfile
+docker-compose*.yaml
