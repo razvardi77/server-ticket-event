@@ -4,12 +4,15 @@ The constraint tests write rows directly, bypassing the API and its locking, to
 prove that double booking is impossible even if application code gets it wrong.
 """
 
+from datetime import timedelta
+
 import pytest
 from alembic.autogenerate import compare_metadata
 from alembic.migration import MigrationContext
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 
+from openapi_server import clock
 from openapi_server import db as db_module
 from openapi_server.db import database_url, get_engine, seed, transaction
 from openapi_server.db.__main__ import alembic_config
@@ -30,7 +33,8 @@ def _order(session, order_id: str, showing_id: str = FREE_SHOWING, status: str =
         status=status,
         total_price=0,
         currency="ILS",
-        created_at=seed.DEMO_SALE_TIME,
+        showing_starts_at=seed.demo_starts_at(14, "16:30"),
+        created_at=seed.demo_sale_time(),
     )
     session.add(order)
     session.flush()
@@ -83,7 +87,7 @@ def test_one_seat_cannot_be_held_twice():
             seat = _seat_id(s, FREE_SHOWING, "A1")
             for oid in ("ord_first", "ord_second"):
                 order = _order(s, oid, status="PENDING")
-                s.add(Hold(showing_id=FREE_SHOWING, seat_id=seat, order_id=oid, expires_at=seed.DEMO_SALE_TIME))
+                s.add(Hold(showing_id=FREE_SHOWING, seat_id=seat, order_id=oid, expires_at=seed.demo_sale_time()))
                 s.flush()
                 assert order
 
@@ -131,8 +135,43 @@ def test_seeded_halls_match_their_layouts():
             assert sorted(labels) == sorted(seed.seat_labels(layout))
 
 
-def test_demo_showings_are_in_2027():
-    assert all(starts.startswith("2027-") for _, _, _, starts, _ in seed.SHOWINGS)
+# ---- Demo dates relative to today ----
+@pytest.mark.parametrize("today", ["2026-12-23T10:00:00+00:00", "2028-07-01T10:00:00+00:00"])
+def test_demo_showings_are_always_in_the_future(monkeypatch, frozen, today):
+    monkeypatch.delenv("DEMO_ANCHOR_DATE")
+    frozen.move_to(today)
+    now = clock.now()
+
+    assert all(now < seed.demo_starts_at(*s[3]) < now + timedelta(days=30) for s in seed.SHOWINGS)
+
+
+def test_anchor_is_the_date_in_israel_not_utc(monkeypatch, frozen):
+    monkeypatch.delenv("DEMO_ANCHOR_DATE")
+    frozen.move_to("2026-12-23T22:30:00+00:00")  # already the 24th in Israel
+    assert seed.anchor_date().isoformat() == "2026-12-24"
+
+
+def test_demo_times_follow_daylight_saving(monkeypatch):
+    monkeypatch.setenv("DEMO_ANCHOR_DATE", "2026-10-20")  # Israel's clocks go back on 25 October
+    assert seed.demo_starts_at(1, "20:30").isoformat() == "2026-10-21T20:30:00+03:00"
+    assert seed.demo_starts_at(10, "20:30").isoformat() == "2026-10-30T20:30:00+02:00"
+
+
+def test_past_demo_showings_move_but_orders_keep_their_date(client, alice, buy, tickets, monkeypatch, frozen):
+    order = buy(alice, ["A1"])
+    monkeypatch.delenv("DEMO_ANCHOR_DATE")
+    frozen.move_to("2027-02-13T10:00:00+00:00")  # shw_40202 was on the 12th, shw_50302 is on the 14th
+    with transaction() as s:
+        moved = seed.refresh_demo_dates(s)
+        assert seed.refresh_demo_dates(s) == 0  # a second start changes nothing
+
+    assert moved == 10  # all but shw_50302 (14 Feb) and shw_60401 (18 Feb)
+    assert client.get("/showings/shw_40202").json()["startsAt"] == "2027-02-27T16:30:00+02:00"
+    assert client.get("/showings/shw_50302").json()["startsAt"] == "2027-02-14T19:00:00+02:00"
+    login = client.post("/login", json={"username": "alice", "password": "secret123"}).json()
+    alice = {"Authorization": f"Bearer {login['access_token']}"}  # the old token has expired
+    assert client.get(f"/orders/{order['id']}", headers=alice).json()["showing"] == order["showing"]
+    assert tickets(alice, order["id"])[0]["startsAt"] == "2027-02-12T16:30:00+02:00"
 
 
 # ---- Persistence ----

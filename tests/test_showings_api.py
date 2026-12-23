@@ -6,7 +6,7 @@ from openapi_server.db import seed
 from openapi_server.impl import orders_impl
 
 SHOWING_FIELDS = {
-    "id", "movieTitle", "theaterName", "location", "hallNumber", "startsAt", "pricePerSeat", "currency",
+    "id", "movieId", "movieTitle", "theaterName", "location", "hallNumber", "startsAt", "pricePerSeat", "currency",
 }
 
 
@@ -21,7 +21,12 @@ def test_list_all_showings(client):
     assert r.status_code == 200
     assert _ids(r) == {s[0] for s in seed.SHOWINGS}
     for showing in r.json():
-        assert set(showing) == SHOWING_FIELDS  # movieId is internal and never exposed
+        assert set(showing) == SHOWING_FIELDS
+
+
+def test_movie_id_from_a_showing_works_as_a_filter(client):
+    movie_id = client.get("/showings/shw_30101").json()["movieId"]
+    assert _ids(client.get("/showings", params={"movieId": movie_id})) == {"shw_30101", "shw_30102"}
 
 
 @pytest.mark.parametrize(
@@ -61,6 +66,7 @@ def test_get_showing(client):
     assert r.status_code == 200
     assert r.json() == {
         "id": "shw_10293",
+        "movieId": "mov_lotr1",
         "movieTitle": "The Fellowship of the Ring",
         "theaterName": "Cinema City Glilot",
         "location": "Glilot, Tel Aviv",

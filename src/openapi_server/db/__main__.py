@@ -1,6 +1,6 @@
 """Database commands, runnable inside the container:
 
-    python -m openapi_server.db init       # migrate to head, then seed if empty
+    python -m openapi_server.db init       # migrate, seed if empty, renew past demo dates
     python -m openapi_server.db upgrade    # migrations only
     python -m openapi_server.db reset      # DROP all data and re-seed (asks first)
 """
@@ -37,7 +37,10 @@ def main(argv) -> int:
     if cmd == "init":
         with transaction() as session:
             seeded = seed_module.seed_if_empty(session)
+            moved = seed_module.refresh_demo_dates(session)
         print("Seeded demo data." if seeded else "Demo data already present.")
+        if moved:
+            print(f"Moved {moved} past demo showings to new dates.")
     elif cmd == "reset":
         if input("Delete ALL data and re-seed? Type 'yes': ") != "yes":
             return 1

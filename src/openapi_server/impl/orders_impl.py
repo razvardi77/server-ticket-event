@@ -198,7 +198,7 @@ def to_api(order: Order) -> OrderModel:
         id=order.id,
         status=order.status,
         showing_id=order.showing_id,
-        showing=to_model(order.showing),
+        showing=to_model(order.showing, order.showing_starts_at),
         seats=[order_seat.seat.label for order_seat in order.seats],
         passenger_name=order.passenger_name,
         contact_email=order.contact_email,
@@ -258,6 +258,7 @@ def create_order(req: OrderCreateRequest, username: str, idem_key: Optional[str]
                 status="PENDING",
                 total_price=_total(showing, len(seats)),
                 currency=showing.currency,
+                showing_starts_at=showing.starts_at,
                 created_at=now,
                 hold_expires_at=now + timedelta(minutes=HOLD_MINUTES),
                 seats=[OrderSeat(seat=seat, status="HELD") for seat in seats],
@@ -424,7 +425,7 @@ def cancel_order(order_id: str, username: str) -> None:
         if order.status == "PENDING":
             session.execute(delete(Hold).where(Hold.order_id == order.id))
         elif order.status == "CONFIRMED":
-            if order.showing.starts_at <= now:
+            if order.showing_starts_at <= now:
                 raise ApiError(409, "ORDER_NOT_CANCELLABLE", "The showing has already started.")
             used = session.scalar(
                 select(Ticket.id).where(Ticket.order_id == order.id, Ticket.used_at.is_not(None)).limit(1)

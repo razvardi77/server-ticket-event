@@ -301,7 +301,7 @@ def test_cancel_confirmed_order_releases_sold_seats(client, alice, confirmed_ord
 
 
 def test_cancel_confirmed_order_after_showing_started(client, alice, confirmed_order, seat_status, db):
-    db.set_starts_at(FREE_SHOWING, datetime.now(timezone.utc) - timedelta(minutes=5))
+    db.set_order_starts_at(confirmed_order["id"], datetime.now(timezone.utc) - timedelta(minutes=5))
     r = client.delete(f"/orders/{confirmed_order['id']}", headers=alice)
 
     assert r.status_code == 409

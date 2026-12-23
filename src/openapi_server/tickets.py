@@ -100,8 +100,9 @@ def _status(ticket: Ticket) -> TicketStatus:
     return "USED" if ticket.used_at else "VALID"
 
 
-def _local(showing: Showing) -> datetime:
-    return showing.starts_at.astimezone(ZoneInfo(showing.hall.timezone))
+def _local_start(order: Order) -> datetime:
+    """When the ticket is for: the start time saved on the order."""
+    return order.showing_starts_at.astimezone(ZoneInfo(order.showing.hall.timezone))
 
 
 def _ticket_query():
@@ -136,7 +137,7 @@ def _to_out(order: Order, ticket: Ticket) -> TicketOut:
         movie_title=showing.movie.title,
         theater_name=showing.hall.cinema_name,
         hall_number=showing.hall.number,
-        starts_at=_local(showing),
+        starts_at=_local_start(order),
         used_at=ticket.used_at,
         qr_url=f"/orders/{order.id}/tickets/{ticket.id}/qr",
     )
@@ -247,7 +248,7 @@ def validate_ticket(
             seat=ticket.seat.label,
             showing_id=showing.id,
             movie_title=showing.movie.title,
-            starts_at=_local(showing),
+            starts_at=_local_start(ticket.order_seat.order),
             used_at=ticket.used_at,
         )
         if admitted:

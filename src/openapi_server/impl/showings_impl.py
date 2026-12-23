@@ -26,15 +26,17 @@ def showing_query():
     return select(Showing).options(joinedload(Showing.movie), joinedload(Showing.hall))
 
 
-def to_model(s: Showing) -> ShowingModel:
-    """The API view of a showing. Times are shown in the cinema's own time zone."""
+def to_model(s: Showing, starts_at: Optional[datetime] = None) -> ShowingModel:
+    """The API view of a showing. Times are shown in the cinema's own time zone.
+    An order passes the start time it was made for."""
     return ShowingModel(
         id=s.id,
+        movie_id=s.movie_id,
         movie_title=s.movie.title,
         theater_name=s.hall.cinema_name,
         location=s.hall.location,
         hall_number=s.hall.number,
-        starts_at=s.starts_at.astimezone(ZoneInfo(s.hall.timezone)),
+        starts_at=(starts_at or s.starts_at).astimezone(ZoneInfo(s.hall.timezone)),
         price_per_seat=float(s.price_per_seat),
         currency=s.currency,
     )

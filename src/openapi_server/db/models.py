@@ -140,6 +140,9 @@ class Order(Base):
     payment_token: Mapped[Optional[str]] = mapped_column(String(200))
     total_price: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     currency: Mapped[str] = mapped_column(String(3))
+    # Copied from the showing when the order is made. Demo showings move forward when
+    # they have passed (seed.refresh_demo_dates); an existing order must not.
+    showing_starts_at: Mapped[datetime] = mapped_column(TZ)
     created_at: Mapped[datetime] = mapped_column(TZ)
     hold_expires_at: Mapped[Optional[datetime]] = mapped_column(TZ)
     confirmed_at: Mapped[Optional[datetime]] = mapped_column(TZ)

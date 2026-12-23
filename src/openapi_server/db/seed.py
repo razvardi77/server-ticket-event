@@ -1,20 +1,28 @@
-"""Demo data: two cinema chains, realistic halls, showings in February 2027.
+"""Demo data: two cinema chains, realistic halls, showings in the coming weeks.
 
 `python -m openapi_server.db init` seeds an empty database once; the tests call
-`reset()` before every test. Times are Israel local time (+02:00 in February).
+`reset()``reset()` before every test.
+
+Showings are scheduled relative to today, so the demo never runs out of future
+showings: each has a number of days and an Israel wall-clock time. `init` also
+calls `refresh_demo_dates()`, which moves showings that have already started.
+DEMO_ANCHOR_DATE=YYYY-MM-DD replaces "today" (the tests pin it).
 
 Halls are described row by row with `rows()`, e.g. a hall with 4 narrow front
 rows and 8 wide back rows is `rows(4, 14) + rows(8, 18)`. Row letters skip I and
 O like most real cinemas do (they look like 1 and 0 on a ticket).
 """
 
-from datetime import datetime, timezone
+import os
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Dict, List, Tuple
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import Engine, func, insert, select, text
+from sqlalchemy import Engine, func, insert, select, text, update
 from sqlalchemy.orm import Session
 
+from openapi_server import clock
 from openapi_server.db.models import (
     Base,
     Hall,
@@ -25,6 +33,25 @@ from openapi_server.db.models import (
     Seat,
     Showing,
 )
+
+LOCAL_TZ = ZoneInfo("Asia/Jerusalem")
+
+
+def anchor_date() -> date:
+    pinned = os.environ.get("DEMO_ANCHOR_DATE")
+    return date.fromisoformat(pinned) if pinned else clock.now().astimezone(LOCAL_TZ).date()
+
+
+def demo_starts_at(days: int, local_time: str) -> datetime:
+    """`days` after the anchor at an Israel wall-clock time; zoneinfo picks +02:00 or +03:00."""
+    day = anchor_date() + timedelta(days=days)
+    return datetime.combine(day, time.fromisoformat(local_time), tzinfo=LOCAL_TZ)
+
+
+def demo_sale_time() -> datetime:
+    """When the box-office sales were made: a week before the anchor."""
+    return demo_starts_at(-7, "11:00")
+
 
 ROW_LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ"  # no I, no O
 
@@ -74,22 +101,22 @@ def _hall(cinema: str, number: int) -> Tuple[str, str, int]:
     return next(key for key in HALLS if key[0] == cinema and key[2] == number)
 
 
-# id, movie, hall, starts at (local), price
+# id, movie, hall, (days after the anchor, local time), price
 SHOWINGS = [
     # ---- Cinema City ----
-    ("shw_10293", "mov_lotr1", _hall("Cinema City Glilot", 7), "2027-02-04T20:30:00+02:00", "49.90"),
-    ("shw_30101", "mov_dune2", _hall("Cinema City Glilot", 11), "2027-02-08T22:00:00+02:00", "72.00"),
-    ("shw_20511", "mov_interstellar", _hall("Cinema City Jerusalem", 1), "2027-02-04T21:00:00+02:00", "42.00"),
-    ("shw_50301", "mov_oppenheimer", _hall("Cinema City Jerusalem", 9), "2027-02-10T20:15:00+02:00", "52.00"),
-    ("shw_10310", "mov_lotr2", _hall("Cinema City Rishon LeZion", 4), "2027-02-06T19:45:00+02:00", "47.00"),
-    ("shw_40202", "mov_spirited", _hall("Cinema City Rishon LeZion", 6), "2027-02-12T16:30:00+02:00", "38.50"),
+    ("shw_10293", "mov_lotr1", _hall("Cinema City Glilot", 7), (6, "20:30"), "49.90"),
+    ("shw_30101", "mov_dune2", _hall("Cinema City Glilot", 11), (10, "22:00"), "72.00"),
+    ("shw_20511", "mov_interstellar", _hall("Cinema City Jerusalem", 1), (6, "21:00"), "42.00"),
+    ("shw_50301", "mov_oppenheimer", _hall("Cinema City Jerusalem", 9), (12, "20:15"), "52.00"),
+    ("shw_10310", "mov_lotr2", _hall("Cinema City Rishon LeZion", 4), (8, "19:45"), "47.00"),
+    ("shw_40202", "mov_spirited", _hall("Cinema City Rishon LeZion", 6), (14, "16:30"), "38.50"),
     # ---- Cinema Planet ----
-    ("shw_10294", "mov_lotr1", _hall("Cinema Planet Haifa", 3), "2027-02-05T18:00:00+02:00", "45.00"),
-    ("shw_20530", "mov_interstellar", _hall("Cinema Planet Rishonim", 12), "2027-02-07T21:30:00+02:00", "64.00"),
-    ("shw_60401", "mov_inception", _hall("Cinema Planet Rishonim", 3), "2027-02-18T21:00:00+02:00", "46.00"),
-    ("shw_40201", "mov_spirited", _hall("Cinema Planet Jerusalem", 2), "2027-02-05T11:00:00+02:00", "36.00"),
-    ("shw_30102", "mov_dune2", _hall("Cinema Planet Beer Sheva", 5), "2027-02-04T20:00:00+02:00", "39.00"),
-    ("shw_50302", "mov_oppenheimer", _hall("Cinema Planet Beer Sheva", 8), "2027-02-14T19:00:00+02:00", "44.00"),
+    ("shw_10294", "mov_lotr1", _hall("Cinema Planet Haifa", 3), (7, "18:00"), "45.00"),
+    ("shw_20530", "mov_interstellar", _hall("Cinema Planet Rishonim", 12), (9, "21:30"), "64.00"),
+    ("shw_60401", "mov_inception", _hall("Cinema Planet Rishonim", 3), (20, "21:00"), "46.00"),
+    ("shw_40201", "mov_spirited", _hall("Cinema Planet Jerusalem", 2), (7, "11:00"), "36.00"),
+    ("shw_30102", "mov_dune2", _hall("Cinema Planet Beer Sheva", 5), (6, "20:00"), "39.00"),
+    ("shw_50302", "mov_oppenheimer", _hall("Cinema Planet Beer Sheva", 8), (16, "19:00"), "44.00"),
 ]
 CURRENCY = "ILS"
 
@@ -115,7 +142,6 @@ DEMO_HELD: Dict[str, List[str]] = {
     "shw_10293": ["A5", "A6"],
     "shw_20530": ["F9", "F10"],
 }
-DEMO_SALE_TIME = datetime(2027, 1, 1, 9, 0, tzinfo=timezone.utc)
 
 
 def seed(session: Session) -> None:
@@ -157,7 +183,7 @@ def seed_catalog(session: Session) -> None:
                 "id": sid,
                 "movie_id": movie,
                 "hall_id": hall_ids[hall],
-                "starts_at": datetime.fromisoformat(starts),
+                "starts_at": demo_starts_at(*starts),
                 "price_per_seat": Decimal(price),
                 "currency": CURRENCY,
             }
@@ -180,6 +206,8 @@ def seed_sales(session: Session) -> None:
         return [found[label] for label in labels]
 
     prices = {s[0]: Decimal(s[4]) for s in SHOWINGS}
+    starts = dict(session.execute(select(Showing.id, Showing.starts_at)).all())
+    sold_at = demo_sale_time()
     session.execute(
         insert(Order),
         [
@@ -190,8 +218,9 @@ def seed_sales(session: Session) -> None:
                 "status": "CONFIRMED",
                 "total_price": prices[sid] * len(labels),
                 "currency": CURRENCY,
-                "created_at": DEMO_SALE_TIME,
-                "confirmed_at": DEMO_SALE_TIME,
+                "showing_starts_at": starts[sid],
+                "created_at": sold_at,
+                "confirmed_at": sold_at,
             }
             for sid, labels in DEMO_SOLD.items()
         ],
@@ -221,6 +250,23 @@ def seed_if_empty(session: Session) -> bool:
         return False
     seed(session)
     return True
+
+
+def refresh_demo_dates(session: Session) -> int:
+    """Give demo showings that have already started a new future date. Returns how many.
+
+    Customers' orders keep the start time they were made for (orders.showing_starts_at);
+    showings that are not part of the demo data are never touched."""
+    now = clock.now()
+    moved = 0
+    for sid, _, _, starts, _ in SHOWINGS:
+        new_start = demo_starts_at(*starts)
+        if new_start <= now:
+            continue  # pinned to a past anchor
+        moved += session.execute(
+            update(Showing).where(Showing.id == sid, Showing.starts_at <= now).values(starts_at=new_start)
+        ).rowcount
+    return moved
 
 
 CATALOG_TABLES = ("movies", "halls", "seats", "showings")

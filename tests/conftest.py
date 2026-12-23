@@ -27,6 +27,7 @@ TEST_DATABASE_URL = os.environ.get(
 os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.pop("ORDER_HOLD_MINUTES", None)
 os.environ.pop("DOOR_API_KEY", None)
+os.environ["DEMO_ANCHOR_DATE"] = "2027-01-29"  # puts the demo showings in February 2027
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
@@ -212,6 +213,12 @@ class DB:
     def set_starts_at(showing_id: str, starts_at: datetime) -> None:
         with transaction() as s:
             s.execute(update(Showing).where(Showing.id == showing_id).values(starts_at=starts_at))
+
+    @staticmethod
+    def set_order_starts_at(order_id: str, starts_at: datetime) -> None:
+        """Change when an existing order's showing starts (orders keep their own copy)."""
+        with transaction() as s:
+            s.execute(update(Order).where(Order.id == order_id).values(showing_starts_at=starts_at))
 
     @staticmethod
     def order_status(order_id: str) -> str:
