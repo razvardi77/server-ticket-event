@@ -137,6 +137,7 @@ class Order(Base):
     status: Mapped[str] = mapped_column(String(16))
     passenger_name: Mapped[Optional[str]] = mapped_column(String(200))
     contact_email: Mapped[Optional[str]] = mapped_column(String(320))
+    # Only while PENDING (check constraint below); never returned by the API.
     payment_token: Mapped[Optional[str]] = mapped_column(String(200))
     total_price: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     currency: Mapped[str] = mapped_column(String(3))
@@ -156,6 +157,9 @@ class Order(Base):
     __table_args__ = (
         CheckConstraint(_in("status", ORDER_STATUSES), name="status"),
         CheckConstraint("total_price >= 0", name="total_not_negative"),
+        CheckConstraint(
+            "payment_token IS NULL OR status = 'PENDING'", name="token_only_while_pending"
+        ),
         # Target for order_seats' composite FK (keeps order_seats.showing_id honest).
         UniqueConstraint("id", "showing_id"),
     )
@@ -226,7 +230,8 @@ class Payment(Base):
     """One charge attempt against the (mock) payment gateway.
 
     Card data is limited to brand + last 4 digits; the check constraint makes
-    it impossible to store anything longer. The number and CVC are never kept."""
+    it impossible to store anything longer. The number, CVC and payment token are
+    never kept."""
 
     __tablename__ = "payments"
 
@@ -235,7 +240,6 @@ class Payment(Base):
     status: Mapped[str] = mapped_column(String(16))
     amount: Mapped[Decimal] = mapped_column(Numeric(10, 2))
     currency: Mapped[str] = mapped_column(String(3))
-    payment_token: Mapped[str] = mapped_column(String(200))
     charge_id: Mapped[Optional[str]] = mapped_column(String(64))
     decline_code: Mapped[Optional[str]] = mapped_column(String(64))
     card_brand: Mapped[Optional[str]] = mapped_column(String(16))

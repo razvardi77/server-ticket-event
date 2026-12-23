@@ -21,7 +21,7 @@ Card handling rules
 -------------------
 * The number and CVC arrive as SecretStr, so they never show up in a repr,
   a log line or model_dump(). They are read once, here, and then dropped.
-* What leaves this module is a fake token, the brand and the last 4 digits.
+* What leaves this module is the brand and the last 4 digits.
 * Malformed input (bad checksum, wrong length, bad CVC) is a 400 the user can
   fix - not a decline. A decline is a 402 and cancels the order.
 """
@@ -74,7 +74,6 @@ class ConfirmRequest(BaseModel):
 @dataclass(frozen=True)
 class ChargeResult:
     approved: bool
-    token: str
     charge_id: Optional[str] = None
     decline_code: Optional[str] = None
     brand: Optional[str] = None
@@ -115,23 +114,22 @@ class MockGateway:
         if not cvc.isdigit() or len(cvc) != (4 if brand == "amex" else 3):
             raise _invalid("The card security code is not valid.")
 
-        token = f"tok_{secrets.token_hex(12)}"  # what we keep instead of the number
         last4 = digits[-4:]
         decline = DECLINED_CARDS.get(digits)
         if decline is None and (card.exp_year, card.exp_month) < (now.year, now.month):
             decline = "expired_card"
         del digits, cvc
-        return self._result(token, decline, brand, last4)
+        return self._result(decline, brand, last4)
 
     def charge_token(self, token: str, amount: Decimal, currency: str) -> ChargeResult:
         brand, last4 = TEST_TOKENS.get(token, (None, None))
-        return self._result(token, DECLINED_TOKENS.get(token), brand, last4)
+        return self._result(DECLINED_TOKENS.get(token), brand, last4)
 
     @staticmethod
-    def _result(token, decline, brand, last4) -> ChargeResult:
+    def _result(decline, brand, last4) -> ChargeResult:
         if decline:
-            return ChargeResult(False, token, decline_code=decline, brand=brand, last4=last4)
-        return ChargeResult(True, token, charge_id=f"ch_{secrets.token_hex(12)}", brand=brand, last4=last4)
+            return ChargeResult(False, decline_code=decline, brand=brand, last4=last4)
+        return ChargeResult(True, charge_id=f"ch_{secrets.token_hex(12)}", brand=brand, last4=last4)
 
 
 GATEWAY = MockGateway()

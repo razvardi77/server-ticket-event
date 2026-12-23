@@ -8,10 +8,12 @@ constraints), which is what also holds across several uvicorn workers.
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
+from conftest import DETAILS
 from openapi_server.db import database_url
 
 SHOWING = "shw_40202"
@@ -130,3 +132,33 @@ def test_seat_writes_wait_for_the_showing_lock(client, alice):
 
     assert still_waiting
     assert result["r"].status_code == 201
+
+
+def test_hold_that_expires_while_confirm_waits_is_not_charged(client, alice, bob, frozen, db):
+    """The confirm is sent in time but gets the showing's lock after the hold ran out."""
+    order = client.post("/orders", headers=alice, json={"showingId": SHOWING, "seats": ["B3"]}).json()
+    client.patch(f"/orders/{order['id']}", headers=alice, json={**DETAILS, "paymentToken": "tok_visa"})
+    other = create_engine(database_url())
+    conn = other.connect()
+    tx = conn.begin()
+    conn.execute(text("SELECT 1 FROM showings WHERE id = :sid FOR NO KEY UPDATE"), {"sid": SHOWING})
+
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.setdefault("r", client.post(f"/orders/{order['id']}/confirm", headers=alice))
+    )
+    worker.start()
+    worker.join(timeout=1.0)
+    still_waiting = worker.is_alive()
+    frozen.tick(timedelta(minutes=8))
+    tx.rollback()
+    conn.close()
+    other.dispose()
+    worker.join(timeout=10)
+
+    assert still_waiting
+    assert result["r"].status_code == 409
+    assert db.order_status(order["id"]) == "EXPIRED"
+    assert db.scalar("SELECT count(*) FROM payments") == 0
+    r = client.post("/orders", headers=bob, json={"showingId": SHOWING, "seats": ["B3"]})
+    assert r.status_code == 201

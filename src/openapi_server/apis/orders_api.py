@@ -165,7 +165,7 @@ async def orders_order_id_confirm_post(
         get_token_bearerAuth
     ),
 ) -> Order:
-    """Checkout. Charges the card sent in the body, or else the paymentToken saved with PATCH, through the (mock) payment gateway. On success the status becomes CONFIRMED and one ticket per seat is issued (GET /orders/{orderId}/tickets). On a decline the order is CANCELLED and its seats are released at once. The card number and CVC are never stored: only the brand, the last 4 digits and a token. """
+    """Checkout. Charges the card sent in the body, or else the paymentToken saved with PATCH, through the (mock) payment gateway. On success the status becomes CONFIRMED and one ticket per seat is issued (GET /orders/{orderId}/tickets). On a decline the order is CANCELLED and its seats are released at once. The card number and CVC are never stored: only the brand and the last 4 digits. """
     if not BaseOrdersApi.subclasses:
         raise HTTPException(status_code=500, detail="Not implemented")
     return await BaseOrdersApi.subclasses[0]().orders_order_id_confirm_post(

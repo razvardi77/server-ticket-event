@@ -90,14 +90,16 @@ def _expire(session: Session, order: Order) -> None:
     """Hold ran out: mark the order EXPIRED and drop the holds it still owns.
     Only this order's holds - the seat may already be held by someone else."""
     order.status = "EXPIRED"
+    order.payment_token = None
     for order_seat in order.seats:
         order_seat.status = "RELEASED"
     session.execute(delete(Hold).where(Hold.order_id == order.id))
 
 
-def _locked_order(session: Session, order_id: str, username: str, now: datetime) -> Order:
+def _locked_order(session: Session, order_id: str, username: str) -> Tuple[Order, datetime]:
     """The caller's order, loaded fresh after taking its showing's lock, with the
-    hold expiry applied. Other users' orders are 404."""
+    hold expiry applied. Other users' orders are 404. Also returns the current time,
+    read after the lock, so waiting for it never makes an expired hold look valid."""
     showing_id = session.scalar(
         select(Order.showing_id)
         .join(User, Order.user_id == User.id)
@@ -109,9 +111,37 @@ def _locked_order(session: Session, order_id: str, username: str, now: datetime)
     order = session.scalar(
         _owned_order_query(order_id, username).execution_options(populate_existing=True)
     )
+    now = clock.now()
     if _is_overdue(order, now):
         _expire(session, order)
-    return order
+    return order, now
+
+
+def sweep_expired(limit: int = 100) -> int:
+    """Expire abandoned PENDING orders, so their payment tokens don't stay in the
+    database. Runs before each new order, in its own transaction. Showings that another
+    request has locked are skipped, so this never waits."""
+    with transaction() as session:
+        now = clock.now()
+        overdue = select(Order.showing_id).where(Order.status == "PENDING", Order.hold_expires_at <= now)
+        showing_ids = session.scalars(
+            select(Showing.id)
+            .where(Showing.id.in_(overdue))
+            .order_by(Showing.id)
+            .with_for_update(key_share=True, skip_locked=True)
+        ).all()
+        orders = session.scalars(
+            select(Order)
+            .where(
+                Order.showing_id.in_(showing_ids), Order.status == "PENDING", Order.hold_expires_at <= now
+            )
+            .options(selectinload(Order.seats))
+            .order_by(Order.id)
+            .limit(limit)
+        ).all()
+        for order in orders:
+            _expire(session, order)
+        return len(orders)
 
 
 def _require_pending(order: Order) -> None:
@@ -194,6 +224,7 @@ def _total(showing: Showing, seat_count: int) -> Decimal:
 
 
 def to_api(order: Order) -> OrderModel:
+    """The API view of an order. The payment token is never sent back."""
     return OrderModel(
         id=order.id,
         status=order.status,
@@ -202,7 +233,7 @@ def to_api(order: Order) -> OrderModel:
         seats=[order_seat.seat.label for order_seat in order.seats],
         passenger_name=order.passenger_name,
         contact_email=order.contact_email,
-        payment_token=order.payment_token,
+        payment_token=None,
         total_price=float(order.total_price),
         currency=order.currency,
         created_at=order.created_at,
@@ -237,7 +268,7 @@ def _issue_tickets(session: Session, order: Order, now: datetime) -> None:
 
 # ---- Sync implementations (run in the thread pool) ----
 def create_order(req: OrderCreateRequest, username: str, idem_key: Optional[str] = None) -> Tuple[Any, bool]:
-    now = clock.now()
+    sweep_expired()
     with transaction() as session:
         user_id = _user_id(session, username)
         fingerprint = idempotency.request_hash("POST", "/orders", req)
@@ -246,6 +277,7 @@ def create_order(req: OrderCreateRequest, username: str, idem_key: Optional[str]
             showing = _lock_showing(session, req.showing_id)
             if showing is None:
                 raise ApiError(400, "INVALID_SHOWING", f"No showing with id '{req.showing_id}'.")
+            now = clock.now()  # after the lock
             if showing.starts_at <= now:
                 raise ApiError(400, "SHOWING_STARTED", "This showing has already started.")
             seats = _resolve_seats(session, showing, req.seats)
@@ -278,15 +310,14 @@ def get_order(order_id: str, username: str) -> OrderModel:
         if order is None:
             raise _not_found()
         if _is_overdue(order, now):  # writing is needed: redo it under the lock
-            order = _locked_order(session, order_id, username, now)
+            order, _ = _locked_order(session, order_id, username)
         return to_api(order)
 
 
 def patch_order(order_id: str, req: OrderPatchRequest, username: str) -> OrderModel:
     """Change only the fields that were sent; validate everything before changing anything."""
-    now = clock.now()
     with transaction() as session:
-        order = _locked_order(session, order_id, username, now)
+        order, now = _locked_order(session, order_id, username)
         _require_pending(order)
 
         seats = None
@@ -335,14 +366,13 @@ def confirm_order(
     Declined -> the order is CANCELLED and its seats released, committed BEFORE
     the 402 goes out, so the seats are back on sale immediately. Retrying needs
     a new order. Missing details (409) and malformed cards (400) change nothing."""
-    now = clock.now()
     card = req.card if req else None
     with transaction() as session:
         user_id = _user_id(session, username)
         fingerprint = idempotency.request_hash("POST", f"/orders/{order_id}/confirm", req)
 
         def work() -> OrderModel:
-            order = _locked_order(session, order_id, username, now)
+            order, now = _locked_order(session, order_id, username)
             _require_pending(order)  # an expired hold is rejected here, before any charge
 
             missing = [
@@ -373,7 +403,7 @@ def confirm_order(
                 result = GATEWAY.charge_card(card, order.total_price, order.currency, now)
             else:
                 result = GATEWAY.charge_token(order.payment_token, order.total_price, order.currency)
-            order.payment_token = result.token
+            order.payment_token = None  # charged or declined: not needed any more
             session.add(
                 Payment(
                     id=f"pay_{secrets.token_hex(8)}",
@@ -381,7 +411,6 @@ def confirm_order(
                     status="APPROVED" if result.approved else "DECLINED",
                     amount=order.total_price,
                     currency=order.currency,
-                    payment_token=result.token,
                     charge_id=result.charge_id,
                     decline_code=result.decline_code,
                     card_brand=result.brand,
@@ -418,9 +447,8 @@ def confirm_order(
 
 def cancel_order(order_id: str, username: str) -> None:
     """Cancel; refunds a CONFIRMED order if the showing hasn't started."""
-    now = clock.now()
     with transaction() as session:
-        order = _locked_order(session, order_id, username, now)
+        order, now = _locked_order(session, order_id, username)
 
         if order.status == "PENDING":
             session.execute(delete(Hold).where(Hold.order_id == order.id))
@@ -440,6 +468,7 @@ def cancel_order(order_id: str, username: str) -> None:
 
         for order_seat in order.seats:
             order_seat.status = "RELEASED"  # this also voids the order's tickets
+        order.payment_token = None
         order.status = "CANCELLED"
         order.cancelled_at = now
 

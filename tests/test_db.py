@@ -104,6 +104,7 @@ def test_order_seat_must_belong_to_the_orders_showing():
     "sql, constraint",
     [
         ("UPDATE orders SET status = 'PAID'", "ck_orders_status"),
+        ("UPDATE orders SET payment_token = 'tok_x'", "ck_orders_token_only_while_pending"),
         ("UPDATE order_seats SET status = 'MAYBE'", "ck_order_seats_status"),
         ("UPDATE showings SET price_per_seat = -1", "ck_showings_price_not_negative"),
         ("UPDATE holds SET expires_at = now()", "ck_holds_demo_hold_is_permanent"),

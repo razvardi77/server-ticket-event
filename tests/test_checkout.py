@@ -61,7 +61,7 @@ def test_card_payment_confirms_and_records_only_last4(client, alice, pending, se
     assert r.status_code == 200
     body = r.json()
     assert body["status"] == "CONFIRMED"
-    assert body["paymentToken"].startswith("tok_")
+    assert body["paymentToken"] is None
     assert seat_status(SHOWING, "A1") == seat_status(SHOWING, "A2") == "SOLD"
     row = db.scalar(
         "SELECT row(status, amount, card_brand, card_last4)::text FROM payments WHERE order_id = :o",
@@ -245,3 +245,29 @@ def test_late_confirm_with_patched_token_is_rejected_without_charging(client, al
 
     assert _confirm(client, alice, order["id"]).status_code == 409
     assert gateway_calls == []
+
+
+# ---- The payment token is short-lived ----
+@pytest.mark.parametrize("ending", ["confirm", "decline", "cancel", "expire", "abandon"])
+def test_payment_token_is_never_returned_and_not_kept(client, alice, bob, pending, db, frozen, ending):
+    token = "tok_chargeDeclined" if ending == "decline" else "tok_only_for_this_test"
+    order = pending()
+    url = f"/orders/{order['id']}"
+    r = client.patch(url, headers=alice, json={"paymentToken": token})
+    assert r.json()["paymentToken"] is None
+    assert token in db.all_text()  # needed until the order is confirmed
+
+    if ending in ("confirm", "decline"):
+        r = client.post(f"{url}/confirm", headers={**alice, "Idempotency-Key": "k1"})
+        assert r.status_code == (200 if ending == "confirm" else 402)
+    elif ending == "cancel":
+        assert client.delete(url, headers=alice).status_code == 204
+    else:
+        frozen.tick(timedelta(minutes=7, seconds=1))
+        if ending == "expire":
+            assert client.get(url, headers=alice).json()["status"] == "EXPIRED"
+        else:  # nobody looks at it again: the next order, by anyone, sweeps it
+            client.post("/orders", headers=bob, json={"showingId": "shw_10310", "seats": ["A1"]})
+            assert db.order_status(order["id"]) == "EXPIRED"
+
+    assert token not in db.all_text()
