@@ -64,9 +64,12 @@
   .stats { display: flex; gap: 12px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .stats b { color: var(--text); font-weight: 600; }
   .stats .o b { color: var(--orphan); }
-  .grid { margin-top: 10px; display: grid; gap: 3px; }
-  .grow { display: flex; gap: 3px; align-items: center; }
-  .grow > em { width: 12px; font-style: normal; font-size: 10px; color: var(--faint); }
+  .grid { margin-top: 10px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+  /* --cols is the hall's widest row. Seats are 14px, or narrower when that row would not
+     fit the card; every row uses the same columns, so seats stay aligned. */
+  .grow { display: grid; grid-template-columns: 12px repeat(var(--cols), minmax(0, 14px)); gap: 3px; align-items: center; }
+  .grow .seat { width: auto; }
+  .grow > em { font-style: normal; font-size: 10px; color: var(--faint); }
   .seat { width: 14px; height: 12px; border-radius: 2px 2px 4px 4px; background: var(--free); transition: background .3s; }
   .seat.SOLD { background: var(--sold); }
   .seat.HELD { background: var(--held); }
@@ -226,6 +229,7 @@
     card.append(stats);
 
     const grid = el("div", "grid");
+    grid.style.setProperty("--cols", Math.max(...sh.rows.map((r) => r.seats.length)));
     for (const r of sh.rows) {
       const row = el("div", "grow");
       row.append(el("em", null, r.row));
