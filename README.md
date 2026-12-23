@@ -18,7 +18,8 @@ docker compose up -d --build
 ```
 
 The API waits for Postgres to be healthy, applies the Alembic migrations, seeds the
-demo data on first start, and serves `http://localhost:8080` (Swagger UI at `/docs`).
+demo data on first start, and serves `http://localhost:8080` (Swagger UI at `/docs`,
+live dashboard at `/dashboard`). `SERVICE_PORT` in `.env` changes the port.
 Data lives in the `pgdata` volume and survives restarts; `docker compose down -v`
 wipes it.
 

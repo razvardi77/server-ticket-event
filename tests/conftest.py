@@ -28,12 +28,13 @@ os.environ["DATABASE_URL"] = TEST_DATABASE_URL
 os.environ.pop("ORDER_HOLD_MINUTES", None)
 os.environ.pop("DOOR_API_KEY", None)
 os.environ.pop("CANCEL_CUTOFF_HOURS", None)
+os.environ.pop("DASHBOARD_ALLOW_REMOTE", None)
 os.environ["DEMO_ANCHOR_DATE"] = "2027-01-29"  # puts the demo showings in February 2027
 
 from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from openapi_server import auth  # noqa: E402
+from openapi_server import auth, monitor  # noqa: E402
 from openapi_server.db import get_engine, transaction  # noqa: E402
 from openapi_server.db import seed  # noqa: E402
 from openapi_server.db.__main__ import upgrade  # noqa: E402
@@ -74,6 +75,7 @@ def database():
 def reset_state(database, monkeypatch):
     """Every test starts from the original demo data, with no users or web orders."""
     seed.reset(database)
+    monitor.reset()
     # The real iteration count makes each register/login take ~0.5s.
     monkeypatch.setattr(auth, "PBKDF2_ITERATIONS", 1_000)
 

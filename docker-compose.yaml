@@ -19,6 +19,8 @@ services:
       DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://tickets:${POSTGRES_PASSWORD:-tickets}@postgres:5432/tickets}
       ORDER_HOLD_MINUTES: ${ORDER_HOLD_MINUTES:-7}
       CANCEL_CUTOFF_HOURS: ${CANCEL_CUTOFF_HOURS:-3}
+      # The browser on the host is not loopback inside Docker; the port is 127.0.0.1 only.
+      DASHBOARD_ALLOW_REMOTE: "1"
       # Door scanners send it as X-Door-Key; unset = door validation disabled (503).
       DOOR_API_KEY: ${DOOR_API_KEY:-}
     depends_on:
